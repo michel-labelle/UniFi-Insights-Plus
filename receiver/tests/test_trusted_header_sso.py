@@ -192,3 +192,15 @@ class TestRequireAuth:
         with pytest.raises(auth.HTTPException) as e:
             auth.require_auth(req({'X-ULI-Proxy-Auth': TOKEN, 'X-ULI-SSO-Auth': SSO_SECRET}))
         assert e.value.status_code == 401
+
+
+class TestNonAsciiHeaders:
+    """Non-ASCII secret headers must be refused, not raise (which would be a 500)."""
+
+    def test_non_ascii_proxy_token_refused(self, auth):
+        assert auth._is_trusted_proxy(req({'X-ULI-Proxy-Auth': 'caf\xe9'})) is False
+
+    def test_non_ascii_sso_secret_refused(self, auth):
+        r = req({'X-ULI-Proxy-Auth': TOKEN, 'X-ULI-SSO-Auth': 'caf\xe9' * 10,
+                 'X-Auth-Request-Email': 'a@example.com'})
+        assert auth._sso_email_from_request(r) is None

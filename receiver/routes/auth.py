@@ -56,7 +56,9 @@ def _is_trusted_proxy(request: Request) -> bool:
     header = request.headers.get('x-uli-proxy-auth')
     if not header:
         return False
-    return _hmac.compare_digest(PROXY_AUTH_TOKEN, header)
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str, which a
+    # client could trigger (headers decode as latin-1) to turn a 401 into a 500.
+    return _hmac.compare_digest(PROXY_AUTH_TOKEN.encode(), header.encode('latin-1', 'replace'))
 
 
 AUTH_ENABLED = os.environ.get('AUTH_ENABLED', 'false').lower() in ('true', '1', 'yes')
@@ -93,7 +95,7 @@ def _sso_secret_ok(request: Request) -> bool:
     if len(SSO_PROXY_SECRET) < _SSO_MIN_SECRET:
         return False
     header = request.headers.get(SSO_SECRET_HEADER) or ''
-    return bool(header) and _hmac.compare_digest(SSO_PROXY_SECRET.encode(), header.encode())
+    return bool(header) and _hmac.compare_digest(SSO_PROXY_SECRET.encode(), header.encode('utf-8', 'replace'))
 
 
 def _sso_email_from_request(request: Request) -> str | None:

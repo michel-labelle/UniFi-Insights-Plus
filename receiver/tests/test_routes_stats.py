@@ -21,6 +21,9 @@ def client(monkeypatch):
     mock_deps = MagicMock()
     mock_deps.get_conn = MagicMock()
     mock_deps.put_conn = MagicMock()
+    # No spare pool connections by default: queries run in order on one
+    # connection, so ordered mock results line up.  Parallel tests override.
+    mock_deps.try_get_extra_conn = MagicMock(return_value=None)
     mock_deps.enricher_db = MagicMock()
 
     monkeypatch.setitem(sys.modules, 'deps', mock_deps)
@@ -83,6 +86,67 @@ def _mock_cursor_results(mock_deps, results_sequence):
     mock_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
     mock_deps.get_conn.return_value = mock_conn
     return mock_conn, mock_cursor
+
+
+# ── SQL-keyed mocks (order-independent, safe for parallel lanes) ────────────
+
+_TIME = datetime(2026, 3, 20, tzinfo=timezone.utc)
+
+# (substring that identifies the query, result).  First match wins.
+_SQL_RESULTS = [
+    ('AS threats', {'total': 1000, 'allowed': 500, 'blocked': 300, 'threats': 10}),
+    ('SELECT direction', [{'direction': 'inbound', 'count': 600}]),
+    ('SELECT log_type', [{'log_type': 'firewall', 'count': 800}]),
+    ('rule_action, COUNT(*) as count FROM logs WHERE timestamp >= %s AND log_type',
+     [{'period': _TIME, 'rule_action': 'block', 'count': 7}]),
+    ('date_trunc', [{'period': _TIME, 'count': 42}]),
+    ('geo_country AS country, rule_action',
+     [{'country': 'US', 'rule_action': 'block', 'count': 50},
+      {'country': 'CN', 'rule_action': 'allow', 'count': 30}]),
+    ('service_name, rule_action', [{'service_name': 'SSH', 'rule_action': 'block', 'count': 40}]),
+    ('ip_threats', [{'ip': '5.6.7.8', 'count': 25, 'threat_score': 95, 'last_seen': _TIME}]),
+    ('host(dst_ip)', [{'ip': '8.8.8.8', 'count': 200, 'country': 'US', 'asn': 'Google'}]),
+    ("rule_action = 'block' AND src_ip IS NOT NULL   AND NOT is_public_inet",
+     [{'ip': '192.168.1.10', 'count': 50, 'device_name': 'PC1'}]),
+    ("rule_action = 'allow' AND src_ip IS NOT NULL   AND NOT is_public_inet",
+     [{'ip': '192.168.1.20', 'count': 300, 'device_name': 'Server1'}]),
+    ('host(src_ip) as ip', [{'ip': '1.2.3.4', 'count': 100, 'country': 'US', 'asn': 'AS1', 'threat_score': 90}]),
+    ('dns_query', [{'dns_query': 'example.com', 'count': 150}]),
+]
+
+
+def _sql_keyed_conn(fail_on=None):
+    """A mock connection whose cursor answers each query by its SQL text."""
+    conn = MagicMock()
+    cur = MagicMock()
+    state = {}
+
+    def execute(sql, params=None):
+        flat = ' '.join(sql.split()) if '\n' in sql else sql
+        if fail_on and fail_on in flat:
+            raise Exception('DB error')
+        for frag, result in _SQL_RESULTS:
+            if frag in flat:
+                state['result'] = result
+                return
+        raise AssertionError(f'unexpected SQL: {flat[:120]}')
+
+    cur.execute = MagicMock(side_effect=execute)
+    cur.fetchone = MagicMock(side_effect=lambda: state['result'])
+    cur.fetchall = MagicMock(side_effect=lambda: list(state['result']))
+    conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    return conn, cur
+
+
+def _use_lanes(mock_deps, n_extra, fail_on=None):
+    """Main connection plus ``n_extra`` spare pool connections, all SQL-keyed."""
+    main, main_cur = _sql_keyed_conn(fail_on)
+    extras = [_sql_keyed_conn(fail_on) for _ in range(n_extra)]
+    mock_deps.get_conn.return_value = main
+    # routes.stats imported this function by name, so configure it in place.
+    mock_deps.try_get_extra_conn.side_effect = [c for c, _ in extras] + [None] * 50
+    return main, main_cur, extras
 
 
 class TestStatsOverview:
@@ -177,28 +241,7 @@ class TestStatsTables:
     def test_tables_returns_expected_keys(self, client):
         test_client, mock_deps, _ = client
 
-        # tables runs many queries — we need to provide results for each fetchall
-        _mock_cursor_results(mock_deps, [
-            # consolidated countries (fetchall)
-            [{'country': 'US', 'rule_action': 'block', 'count': 50},
-             {'country': 'CN', 'rule_action': 'allow', 'count': 30}],
-            # consolidated services (fetchall)
-            [{'service_name': 'SSH', 'rule_action': 'block', 'count': 40}],
-            # top_blocked_ips (fetchall)
-            [{'ip': '1.2.3.4', 'count': 100, 'country': 'US', 'asn': 'AS1234', 'threat_score': 90}],
-            # top_blocked_internal_ips (fetchall)
-            [{'ip': '192.168.1.10', 'count': 50, 'device_name': 'PC1'}],
-            # top_threat_ips (fetchall)
-            [{'ip': '5.6.7.8', 'count': 25, 'country': 'RU', 'asn': 'AS5678',
-              'city': 'Moscow', 'rdns': None, 'threat_score': 95,
-              'threat_categories': None, 'last_seen': datetime(2026, 3, 20, tzinfo=timezone.utc)}],
-            # top_allowed_destinations (fetchall)
-            [{'ip': '8.8.8.8', 'count': 200, 'country': 'US', 'asn': 'Google'}],
-            # top_dns (fetchall)
-            [{'dns_query': 'example.com', 'count': 150}],
-            # top_active_internal_ips (fetchall)
-            [{'ip': '192.168.1.20', 'count': 300, 'device_name': 'Server1'}],
-        ])
+        _use_lanes(mock_deps, 0)
 
         resp = test_client.get('/api/stats/tables?time_range=7d')
         assert resp.status_code == 200
@@ -232,3 +275,73 @@ class TestStatsTables:
         assert resp.status_code == 500
         body = resp.json()
         assert 'detail' in body
+
+
+_ALL_KEYS = [
+    'time_range', 'total', 'by_type', 'blocked', 'threats', 'allowed', 'by_direction',
+    'top_blocked_countries', 'top_blocked_ips', 'top_blocked_internal_ips', 'top_threat_ips',
+    'top_blocked_services', 'top_allowed_destinations', 'top_allowed_countries',
+    'top_allowed_services', 'top_active_internal_ips', 'top_dns', 'logs_per_hour',
+    'logs_over_time', 'traffic_by_action',
+]
+
+
+class TestStatsFull:
+    @pytest.mark.parametrize('n_extra', [0, 1, 3])
+    def test_full_payload_same_with_any_lane_count(self, client, n_extra):
+        test_client, mock_deps, _ = client
+        main, main_cur, extras = _use_lanes(mock_deps, n_extra)
+
+        resp = test_client.get('/api/stats?time_range=7d')
+        assert resp.status_code == 200
+        data = resp.json()
+        assert sorted(data) == sorted(_ALL_KEYS)
+        assert data['total'] == 1000 and data['allowed'] == 500
+        assert data['by_type'] == {'firewall': 800}
+        assert data['top_blocked_countries'] == [{'country': 'US', 'count': 50}]
+        assert data['top_allowed_countries'] == [{'country': 'CN', 'count': 30}]
+        assert data['top_blocked_services'] == [{'service_name': 'SSH', 'count': 40}]
+        assert data['top_blocked_internal_ips'][0]['device_name'] == 'PC1'
+        assert data['top_active_internal_ips'][0]['device_name'] == 'Server1'
+        assert data['traffic_by_action'][0]['block'] == 7
+        assert data['logs_per_hour'] == data['logs_over_time']
+
+        # 13 queries in total, spread over every lane
+        total = main_cur.execute.call_count + sum(c.execute.call_count for _, c in extras)
+        assert total == 13
+        assert mock_deps.try_get_extra_conn.call_count >= n_extra
+        for conn, _ in extras:
+            conn.commit.assert_called_once()
+            mock_deps.put_conn.assert_any_call(conn)
+        mock_deps.put_conn.assert_any_call(main)
+
+    def test_falls_back_to_one_connection_when_pool_busy(self, client):
+        test_client, mock_deps, _ = client
+        main, main_cur, _ = _use_lanes(mock_deps, 0)
+
+        resp = test_client.get('/api/stats?time_range=24h')
+        assert resp.status_code == 200
+        assert main_cur.execute.call_count == 13
+        mock_deps.put_conn.assert_called_once_with(main)
+
+    def test_error_in_one_lane_returns_500_and_releases_connections(self, client):
+        test_client, mock_deps, _ = client
+        main, _, extras = _use_lanes(mock_deps, 3, fail_on='ip_threats')
+
+        resp = test_client.get('/api/stats?time_range=24h')
+        assert resp.status_code == 500
+        main.rollback.assert_called()
+        for conn, _ in extras:
+            conn.rollback.assert_called_once()
+            conn.commit.assert_not_called()
+            mock_deps.put_conn.assert_any_call(conn)
+        mock_deps.put_conn.assert_any_call(main)
+
+    def test_tables_uses_spare_connections(self, client):
+        test_client, mock_deps, _ = client
+        _, main_cur, extras = _use_lanes(mock_deps, 3)
+
+        resp = test_client.get('/api/stats/tables?time_range=24h')
+        assert resp.status_code == 200
+        assert resp.json()['top_threat_ips'][0]['last_seen'] == _TIME.isoformat()
+        assert main_cur.execute.call_count + sum(c.execute.call_count for _, c in extras) == 8

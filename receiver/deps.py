@@ -68,6 +68,21 @@ def get_conn(retries=3, wait=0.5):
     raise last_err
 
 
+def try_get_extra_conn(reserve=2):
+    """Borrow an extra pooled connection for parallel read queries, without waiting.
+
+    Returns None instead of blocking or raising when fewer than ``reserve``
+    connections would be left free for other requests, so callers can fall
+    back to running their queries on the connection they already hold.
+    """
+    if db_pool.maxconn - len(db_pool._used) <= reserve:
+        return None
+    try:
+        return get_conn(retries=1)
+    except Exception:
+        return None
+
+
 def put_conn(conn):
     """Return connection to pool, discarding if broken.
 

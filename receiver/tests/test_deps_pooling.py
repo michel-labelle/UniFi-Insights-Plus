@@ -33,6 +33,7 @@ _pool_mod.ThreadedConnectionPool = lambda *a, **kw: MagicMock()
 
 import deps as _deps_module
 _real_put_conn = _deps_module.put_conn
+_real_try_get_extra_conn = _deps_module.try_get_extra_conn
 
 # Restore — remove the contaminated deps module (its singletons like
 # enricher_db and db_pool are MagicMocks from the stub phase) and
@@ -160,3 +161,37 @@ def test_closed_connection_discarded(_patch_pool):
     _real_put_conn(conn)
 
     _patch_pool.putconn.assert_called_once_with(conn, close=True)
+
+
+# ── try_get_extra_conn: borrow spare connections without starving others ────
+
+def _pool_with(monkeypatch, used, maxconn=10):
+    mock_pool = MagicMock()
+    mock_pool.maxconn = maxconn
+    mock_pool._used = {i: object() for i in range(used)}
+    monkeypatch.setattr(_deps_module, 'db_pool', mock_pool)
+    return mock_pool
+
+
+def test_extra_conn_borrowed_when_pool_has_headroom(monkeypatch):
+    _pool_with(monkeypatch, used=3)
+    conn = MagicMock()
+    get_conn = MagicMock(return_value=conn)
+    monkeypatch.setattr(_deps_module, 'get_conn', get_conn)
+    assert _real_try_get_extra_conn() is conn
+    get_conn.assert_called_once_with(retries=1)
+
+
+def test_extra_conn_refused_when_reserve_would_be_used(monkeypatch):
+    _pool_with(monkeypatch, used=8)
+    get_conn = MagicMock()
+    monkeypatch.setattr(_deps_module, 'get_conn', get_conn)
+    assert _real_try_get_extra_conn() is None
+    get_conn.assert_not_called()
+
+
+def test_extra_conn_none_on_pool_error(monkeypatch):
+    from psycopg2 import pool as pg_pool
+    _pool_with(monkeypatch, used=0)
+    monkeypatch.setattr(_deps_module, 'get_conn', MagicMock(side_effect=pg_pool.PoolError('exhausted')))
+    assert _real_try_get_extra_conn() is None

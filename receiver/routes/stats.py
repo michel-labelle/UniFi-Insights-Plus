@@ -4,6 +4,8 @@ import csv
 import io
 import ipaddress
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -12,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from psycopg2.extras import RealDictCursor
 
 from db import get_config, get_wan_ips_from_config
-from deps import get_conn, put_conn, enricher_db
+from deps import get_conn, put_conn, try_get_extra_conn, enricher_db
 from ip_identity import load_identity_config, annotate_record, annotate_ip
 from query_helpers import (parse_time_range, build_log_query, validate_time_params,
                           VALID_TIME_RANGES, device_name_client_lateral,
@@ -226,150 +228,264 @@ def _query_traffic_by_action(cur, cutoff, bucket):
     return sorted(action_map.values(), key=lambda x: x['period'])
 
 
-# TODO: Optimise /api/stats for dashboard load time.
-#   - Option 1: Parallelise the ~12 sequential SQL queries (e.g. asyncio.gather or threaded cursor)
-#   - Option 2: Have the dashboard call /api/stats/overview first to render summary cards instantly,
-#     then backfill the rest from /api/stats asynchronously (lazy-load sections)
+def _run_queries(conn, tasks, max_parallel=4):
+    """Run independent read-only queries, spread over extra pooled connections.
+
+    ``tasks`` is a list of ``(key, fn)`` pairs where ``fn(cur)`` runs one query
+    on a RealDictCursor and returns its result; list the slowest first.  The
+    caller's ``conn`` always takes part.  Up to ``max_parallel - 1`` more
+    connections are borrowed without waiting; when the pool is busy fewer are
+    used, down to running every task on ``conn`` in order.  Returns a dict of
+    results by key.  The first error is re-raised after all lanes stop.
+    """
+    extra = []
+    for _ in range(min(max_parallel, len(tasks)) - 1):
+        c = try_get_extra_conn()
+        if c is None:
+            break
+        extra.append(c)
+
+    results = {}
+    pending = list(reversed(tasks))
+    lock = threading.Lock()
+    failed = threading.Event()
+
+    def drain(c):
+        with c.cursor(cursor_factory=RealDictCursor) as cur:
+            while not failed.is_set():
+                with lock:
+                    if not pending:
+                        return
+                    key, fn = pending.pop()
+                try:
+                    results[key] = fn(cur)
+                except Exception:
+                    failed.set()
+                    raise
+
+    if not extra:
+        drain(conn)
+        return results
+
+    errors = []
+    try:
+        with ThreadPoolExecutor(max_workers=len(extra)) as ex:
+            futures = [ex.submit(drain, c) for c in extra]
+            try:
+                drain(conn)
+            except Exception as e:
+                errors.append(e)
+            for f in futures:
+                try:
+                    f.result()
+                except Exception as e:
+                    errors.append(e)
+    finally:
+        for c in extra:
+            try:
+                c.commit() if not errors else c.rollback()
+            except Exception:
+                pass
+            put_conn(c)
+    if errors:
+        raise errors[0]
+    return results
+
+
+def _cutoff_for(time_range):
+    cutoff = parse_time_range(time_range)
+    if not cutoff:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    return cutoff
+
+
+# ── Overview tier ────────────────────────────────────────────────────────────
+
+def _query_overview_counts(cur, cutoff):
+    cur.execute("""
+        SELECT
+            COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE log_type = 'firewall' AND rule_action = 'allow') AS allowed,
+            COUNT(*) FILTER (WHERE rule_action = 'block') AS blocked,
+            COUNT(*) FILTER (WHERE threat_score > 50) AS threats
+        FROM logs WHERE timestamp >= %s
+    """, [cutoff])
+    return dict(cur.fetchone())
+
+
+def _query_by_direction(cur, cutoff):
+    cur.execute("""
+        SELECT direction, COUNT(*) AS count
+        FROM logs
+        WHERE timestamp >= %s AND direction IS NOT NULL
+        GROUP BY direction ORDER BY count DESC
+    """, [cutoff])
+    return {r['direction']: r['count'] for r in cur.fetchall()}
+
+
+def _query_by_type(cur, cutoff):
+    cur.execute("""
+        SELECT log_type, COUNT(*) AS count
+        FROM logs
+        WHERE timestamp >= %s
+        GROUP BY log_type ORDER BY count DESC
+    """, [cutoff])
+    return {r['log_type']: r['count'] for r in cur.fetchall()}
+
+
+def _overview_tasks(cutoff):
+    return [
+        ('counts', lambda cur: _query_overview_counts(cur, cutoff)),
+        ('by_direction', lambda cur: _query_by_direction(cur, cutoff)),
+        ('by_type', lambda cur: _query_by_type(cur, cutoff)),
+    ]
+
+
+def _overview_payload(r):
+    counts = r['counts']
+    return {
+        'total': counts['total'],
+        'allowed': counts['allowed'],
+        'blocked': counts['blocked'],
+        'threats': counts['threats'],
+        'by_direction': r['by_direction'],
+        'by_type': r['by_type'],
+    }
+
+
+# ── Tables tier ──────────────────────────────────────────────────────────────
+
+def _split_top_by_action(rows, key):
+    """Split rows of (key, rule_action, count) into top-10 blocked and allowed lists."""
+    blocked, allowed = {}, {}
+    for r in rows:
+        entry = {key: r[key], 'count': r['count']}
+        if r['rule_action'] == 'block':
+            blocked[r[key]] = entry
+        else:
+            allowed[r[key]] = entry
+    return (sorted(blocked.values(), key=lambda x: -x['count'])[:10],
+            sorted(allowed.values(), key=lambda x: -x['count'])[:10])
+
+
+def _query_countries_by_action(cur, cutoff):
+    """Consolidated countries query (blocked + allowed outbound)."""
+    cur.execute(
+        "SELECT geo_country AS country, rule_action, COUNT(*) AS count FROM logs "
+        "WHERE timestamp >= %s AND rule_action IN ('block', 'allow') "
+        "AND geo_country IS NOT NULL "
+        "AND (rule_action = 'block' OR direction = 'outbound') "
+        "GROUP BY geo_country, rule_action ORDER BY count DESC",
+        [cutoff]
+    )
+    return _split_top_by_action(cur.fetchall(), 'country')
+
+
+def _query_services_by_action(cur, cutoff):
+    """Consolidated services query (blocked + allowed)."""
+    cur.execute(
+        "SELECT service_name, rule_action, COUNT(*) AS count FROM logs "
+        "WHERE timestamp >= %s AND rule_action IN ('block', 'allow') "
+        "AND service_name IS NOT NULL "
+        "GROUP BY service_name, rule_action ORDER BY count DESC",
+        [cutoff]
+    )
+    return _split_top_by_action(cur.fetchall(), 'service_name')
+
+
+def _tables_tasks(cutoff, exclude_ips):
+    # Slowest first (measured on a 3M-row table) so lanes finish together.
+    return [
+        ('top_allowed_destinations', lambda cur: _query_top_allowed_destinations(cur, cutoff, exclude_ips)),
+        ('top_threat_ips', lambda cur: _query_top_threat_ips(cur, cutoff, exclude_ips)),
+        ('top_blocked_ips', lambda cur: _query_top_blocked_ips(cur, cutoff, exclude_ips)),
+        ('top_active_internal_ips', lambda cur: _query_top_active_internal_ips(cur, cutoff)),
+        ('top_dns', lambda cur: _query_top_dns(cur, cutoff)),
+        ('countries', lambda cur: _query_countries_by_action(cur, cutoff)),
+        ('services', lambda cur: _query_services_by_action(cur, cutoff)),
+        ('top_blocked_internal_ips', lambda cur: _query_top_blocked_internal_ips(cur, cutoff)),
+    ]
+
+
+def _tables_payload(r):
+    top_blocked_countries, top_allowed_countries = r['countries']
+    top_blocked_services, top_allowed_services = r['services']
+    _annotate_internal_ips(r['top_blocked_internal_ips'], r['top_active_internal_ips'])
+    return {
+        'top_blocked_countries': top_blocked_countries,
+        'top_blocked_ips': r['top_blocked_ips'],
+        'top_blocked_internal_ips': r['top_blocked_internal_ips'],
+        'top_threat_ips': r['top_threat_ips'],
+        'top_blocked_services': top_blocked_services,
+        'top_allowed_destinations': r['top_allowed_destinations'],
+        'top_allowed_countries': top_allowed_countries,
+        'top_allowed_services': top_allowed_services,
+        'top_active_internal_ips': r['top_active_internal_ips'],
+        'top_dns': r['top_dns'],
+    }
+
+
+# ── Charts tier ──────────────────────────────────────────────────────────────
+
+def _charts_tasks(cutoff, bucket):
+    return [
+        ('logs_over_time', lambda cur: _query_logs_over_time(cur, cutoff, bucket)),
+        ('traffic_by_action', lambda cur: _query_traffic_by_action(cur, cutoff, bucket)),
+    ]
+
+
+def _charts_payload(r):
+    return {
+        'logs_over_time': r['logs_over_time'],
+        'logs_per_hour': r['logs_over_time'],  # backward-compat alias
+        'traffic_by_action': r['traffic_by_action'],
+    }
+
+
+def _run_stats_endpoint(label, build_tasks, build_payload):
+    """Shared connection handling and error mapping for the stats endpoints."""
+    conn = get_conn()
+    try:
+        results = _run_queries(conn, build_tasks())
+        conn.commit()
+        return build_payload(results)
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Error fetching %s", label)
+        raise HTTPException(status_code=500, detail="Internal server error") from e
+    finally:
+        put_conn(conn)
+
+
 @router.get("/api/stats")
 def get_stats(
     time_range: str = Query("24h", description="1h,6h,24h,7d,30d,60d"),
 ):
-    cutoff = parse_time_range(time_range)
-    if not cutoff:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    """Full dashboard payload: overview + charts + tables in one response.
 
+    The web dashboard loads the three tiers from their own endpoints; this
+    combined endpoint serves the MCP tools and API clients.  Its queries are
+    the same as the tier endpoints and run in parallel lanes.
+    """
+    cutoff = _cutoff_for(time_range)
     bucket = _get_bucket(time_range)
 
-    conn = get_conn()
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # Total logs
-            cur.execute("SELECT COUNT(*) as total FROM logs WHERE timestamp >= %s", [cutoff])
-            total = cur.fetchone()['total']
+    def tasks():
+        exclude_ips = _build_exclude_ips()
+        charts = _charts_tasks(cutoff, bucket)
+        tables = _tables_tasks(cutoff, exclude_ips)
+        # The two chart scans are the slowest; run them first.
+        return charts + tables + _overview_tasks(cutoff)
 
-            # By type
-            cur.execute(
-                "SELECT log_type, COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s GROUP BY log_type ORDER BY count DESC",
-                [cutoff]
-            )
-            by_type = {r['log_type']: r['count'] for r in cur.fetchall()}
-
-            # Blocked count
-            cur.execute(
-                "SELECT COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND rule_action = 'block'",
-                [cutoff]
-            )
-            blocked = cur.fetchone()['count']
-
-            # Threat count (score > 50)
-            cur.execute(
-                "SELECT COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND threat_score > 50",
-                [cutoff]
-            )
-            threats = cur.fetchone()['count']
-
-            # Top blocked countries
-            cur.execute(
-                "SELECT geo_country as country, COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND rule_action = 'block' AND geo_country IS NOT NULL "
-                "GROUP BY geo_country ORDER BY count DESC LIMIT 10",
-                [cutoff]
-            )
-            top_blocked_countries = [dict(r) for r in cur.fetchall()]
-
-            exclude_ips = _build_exclude_ips()
-            top_blocked_ips = _query_top_blocked_ips(cur, cutoff, exclude_ips)
-            top_blocked_internal_ips = _query_top_blocked_internal_ips(cur, cutoff)
-            top_threat_ips = _query_top_threat_ips(cur, cutoff, exclude_ips)
-
-            logs_over_time = _query_logs_over_time(cur, cutoff, bucket)
-            traffic_by_action = _query_traffic_by_action(cur, cutoff, bucket)
-
-            # Direction breakdown
-            cur.execute(
-                "SELECT direction, COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND direction IS NOT NULL "
-                "GROUP BY direction ORDER BY count DESC",
-                [cutoff]
-            )
-            by_direction = {r['direction']: r['count'] for r in cur.fetchall()}
-
-            top_dns = _query_top_dns(cur, cutoff)
-
-            # Top blocked services
-            cur.execute(
-                "SELECT service_name, COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND rule_action = 'block' AND service_name IS NOT NULL "
-                "GROUP BY service_name ORDER BY count DESC LIMIT 10",
-                [cutoff]
-            )
-            top_blocked_services = [dict(r) for r in cur.fetchall()]
-
-            # Allowed count
-            cur.execute(
-                "SELECT COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND log_type = 'firewall' AND rule_action = 'allow'",
-                [cutoff]
-            )
-            allowed = cur.fetchone()['count']
-
-            top_allowed_destinations = _query_top_allowed_destinations(cur, cutoff, exclude_ips)
-
-            # Top allowed countries (outbound destinations)
-            cur.execute(
-                "SELECT geo_country as country, COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND rule_action = 'allow' "
-                "AND geo_country IS NOT NULL AND direction = 'outbound' "
-                "GROUP BY geo_country ORDER BY count DESC LIMIT 10",
-                [cutoff]
-            )
-            top_allowed_countries = [dict(r) for r in cur.fetchall()]
-
-            # Top allowed services
-            cur.execute(
-                "SELECT service_name, COUNT(*) as count FROM logs "
-                "WHERE timestamp >= %s AND rule_action = 'allow' AND service_name IS NOT NULL "
-                "GROUP BY service_name ORDER BY count DESC LIMIT 10",
-                [cutoff]
-            )
-            top_allowed_services = [dict(r) for r in cur.fetchall()]
-
-            top_active_internal_ips = _query_top_active_internal_ips(cur, cutoff)
-
-            _annotate_internal_ips(top_blocked_internal_ips, top_active_internal_ips)
-
-        conn.commit()
+    def payload(r):
         return {
             'time_range': time_range,
-            'total': total,
-            'by_type': by_type,
-            'blocked': blocked,
-            'threats': threats,
-            'allowed': allowed,
-            'by_direction': by_direction,
-            'top_blocked_countries': top_blocked_countries,
-            'top_blocked_ips': top_blocked_ips,
-            'top_blocked_internal_ips': top_blocked_internal_ips,
-            'top_threat_ips': top_threat_ips,
-            'top_blocked_services': top_blocked_services,
-            'top_allowed_destinations': top_allowed_destinations,
-            'top_allowed_countries': top_allowed_countries,
-            'top_allowed_services': top_allowed_services,
-            'top_active_internal_ips': top_active_internal_ips,
-            'top_dns': top_dns,
-            'logs_per_hour': logs_over_time,  # backward-compat alias for logs_over_time
-            'logs_over_time': logs_over_time,
-            'traffic_by_action': traffic_by_action,
+            **_overview_payload(r),
+            **_tables_payload(r),
+            **_charts_payload(r),
         }
-    except Exception as e:
-        conn.rollback()
-        logger.exception("Error fetching stats")
-        raise HTTPException(status_code=500, detail="Internal server error") from e
-    finally:
-        put_conn(conn)
+
+    return _run_stats_endpoint("stats", tasks, payload)
 
 
 @router.get("/api/stats/overview")
@@ -378,57 +494,14 @@ def get_stats_overview(
 ):
     """Lightweight traffic overview: total, allowed, blocked, threats, direction breakdown.
 
-    Single query — designed for the browser extension popup where latency matters.
+    Designed for the browser extension popup and the dashboard's first paint.
     """
-    cutoff = parse_time_range(time_range)
-    if not cutoff:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-
-    conn = get_conn()
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("""
-                SELECT
-                    COUNT(*) AS total,
-                    COUNT(*) FILTER (WHERE log_type = 'firewall' AND rule_action = 'allow') AS allowed,
-                    COUNT(*) FILTER (WHERE rule_action = 'block') AS blocked,
-                    COUNT(*) FILTER (WHERE threat_score > 50) AS threats
-                FROM logs WHERE timestamp >= %s
-            """, [cutoff])
-            row = cur.fetchone()
-
-            cur.execute("""
-                SELECT direction, COUNT(*) AS count
-                FROM logs
-                WHERE timestamp >= %s AND direction IS NOT NULL
-                GROUP BY direction ORDER BY count DESC
-            """, [cutoff])
-            by_direction = {r['direction']: r['count'] for r in cur.fetchall()}
-
-            cur.execute("""
-                SELECT log_type, COUNT(*) AS count
-                FROM logs
-                WHERE timestamp >= %s
-                GROUP BY log_type ORDER BY count DESC
-            """, [cutoff])
-            by_type = {r['log_type']: r['count'] for r in cur.fetchall()}
-
-        conn.commit()
-        return {
-            'time_range': time_range,
-            'total': row['total'],
-            'allowed': row['allowed'],
-            'blocked': row['blocked'],
-            'threats': row['threats'],
-            'by_direction': by_direction,
-            'by_type': by_type,
-        }
-    except Exception as e:
-        conn.rollback()
-        logger.exception("Error fetching stats overview")
-        raise HTTPException(status_code=500, detail="Internal server error") from e
-    finally:
-        put_conn(conn)
+    cutoff = _cutoff_for(time_range)
+    return _run_stats_endpoint(
+        "stats overview",
+        lambda: _overview_tasks(cutoff),
+        lambda r: {'time_range': time_range, **_overview_payload(r)},
+    )
 
 
 @router.get("/api/stats/tables")
@@ -436,83 +509,12 @@ def get_stats_tables(
     time_range: str = Query("24h", description="1h,6h,24h,7d,30d,60d"),
 ):
     """Top-N table data: blocked/allowed countries, IPs, services, DNS, threats."""
-    cutoff = parse_time_range(time_range)
-    if not cutoff:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-
-    conn = get_conn()
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # --- WAN IP exclusion (shared across multiple queries) ---
-            exclude_ips = _build_exclude_ips()
-
-            # --- Consolidated countries query (blocked + allowed) ---
-            cur.execute(
-                "SELECT geo_country AS country, rule_action, COUNT(*) AS count FROM logs "
-                "WHERE timestamp >= %s AND rule_action IN ('block', 'allow') "
-                "AND geo_country IS NOT NULL "
-                "AND (rule_action = 'block' OR direction = 'outbound') "
-                "GROUP BY geo_country, rule_action ORDER BY count DESC",
-                [cutoff]
-            )
-            blocked_countries_map = {}
-            allowed_countries_map = {}
-            for r in cur.fetchall():
-                entry = {'country': r['country'], 'count': r['count']}
-                if r['rule_action'] == 'block':
-                    blocked_countries_map[r['country']] = entry
-                else:
-                    allowed_countries_map[r['country']] = entry
-            top_blocked_countries = sorted(blocked_countries_map.values(), key=lambda x: -x['count'])[:10]
-            top_allowed_countries = sorted(allowed_countries_map.values(), key=lambda x: -x['count'])[:10]
-
-            # --- Consolidated services query (blocked + allowed) ---
-            cur.execute(
-                "SELECT service_name, rule_action, COUNT(*) AS count FROM logs "
-                "WHERE timestamp >= %s AND rule_action IN ('block', 'allow') "
-                "AND service_name IS NOT NULL "
-                "GROUP BY service_name, rule_action ORDER BY count DESC",
-                [cutoff]
-            )
-            blocked_services_map = {}
-            allowed_services_map = {}
-            for r in cur.fetchall():
-                entry = {'service_name': r['service_name'], 'count': r['count']}
-                if r['rule_action'] == 'block':
-                    blocked_services_map[r['service_name']] = entry
-                else:
-                    allowed_services_map[r['service_name']] = entry
-            top_blocked_services = sorted(blocked_services_map.values(), key=lambda x: -x['count'])[:10]
-            top_allowed_services = sorted(allowed_services_map.values(), key=lambda x: -x['count'])[:10]
-
-            top_blocked_ips = _query_top_blocked_ips(cur, cutoff, exclude_ips)
-            top_blocked_internal_ips = _query_top_blocked_internal_ips(cur, cutoff)
-            top_threat_ips = _query_top_threat_ips(cur, cutoff, exclude_ips)
-            top_allowed_destinations = _query_top_allowed_destinations(cur, cutoff, exclude_ips)
-            top_dns = _query_top_dns(cur, cutoff)
-            top_active_internal_ips = _query_top_active_internal_ips(cur, cutoff)
-
-            _annotate_internal_ips(top_blocked_internal_ips, top_active_internal_ips)
-
-        conn.commit()
-        return {
-            'top_blocked_countries': top_blocked_countries,
-            'top_blocked_ips': top_blocked_ips,
-            'top_blocked_internal_ips': top_blocked_internal_ips,
-            'top_threat_ips': top_threat_ips,
-            'top_blocked_services': top_blocked_services,
-            'top_allowed_destinations': top_allowed_destinations,
-            'top_allowed_countries': top_allowed_countries,
-            'top_allowed_services': top_allowed_services,
-            'top_active_internal_ips': top_active_internal_ips,
-            'top_dns': top_dns,
-        }
-    except Exception as e:
-        conn.rollback()
-        logger.exception("Error fetching stats tables")
-        raise HTTPException(status_code=500, detail="Internal server error") from e
-    finally:
-        put_conn(conn)
+    cutoff = _cutoff_for(time_range)
+    return _run_stats_endpoint(
+        "stats tables",
+        lambda: _tables_tasks(cutoff, _build_exclude_ips()),
+        _tables_payload,
+    )
 
 
 @router.get("/api/stats/charts")
@@ -520,30 +522,13 @@ def get_stats_charts(
     time_range: str = Query("24h", description="1h,6h,24h,7d,30d,60d"),
 ):
     """Time-series chart data: logs over time and traffic by action."""
-    cutoff = parse_time_range(time_range)
-    if not cutoff:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-
+    cutoff = _cutoff_for(time_range)
     bucket = _get_bucket(time_range)
-
-    conn = get_conn()
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            logs_over_time = _query_logs_over_time(cur, cutoff, bucket)
-            traffic_by_action = _query_traffic_by_action(cur, cutoff, bucket)
-
-        conn.commit()
-        return {
-            'logs_over_time': logs_over_time,
-            'logs_per_hour': logs_over_time,  # backward-compat alias
-            'traffic_by_action': traffic_by_action,
-        }
-    except Exception as e:
-        conn.rollback()
-        logger.exception("Error fetching stats charts")
-        raise HTTPException(status_code=500, detail="Internal server error") from e
-    finally:
-        put_conn(conn)
+    return _run_stats_endpoint(
+        "stats charts",
+        lambda: _charts_tasks(cutoff, bucket),
+        _charts_payload,
+    )
 
 
 @router.get("/api/stats/ip-pairs")
